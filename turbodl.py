@@ -1,3 +1,5 @@
+# [upgrade-v2]
+# [fix-v7] pause callable no longer shadowed by the paused-groups set (was: every piece died with TypeError)
 """
 turbodl.py: multi-connection ranged downloader (the server-side twin of fastdl's browser "turbo" method).
 
@@ -46,7 +48,12 @@ class Item:
     """One file to fetch: url -> dest (dest is created/pre-allocated by TurboPool.add)."""
 
     def __init__(self, url: str, dest: str, headers: dict | None = None, size_hint: int = 0,
-                 piece_cap: int = 0, tag=None, label: str = ""):
+                 piece_cap: int = 0, tag=None, label: str = "", group=None, cancelled=None,
+                 on_bytes=None, on_done=None):
+        self.group = group                # e.g. a job id: fair-share + pause/resume work per group
+        self.cancelled = cancelled        # per-item cancel check (falls back to the pool's)
+        self.on_bytes = on_bytes
+        self.on_done = on_done
         self.url = url
         self.dest = dest
         self.headers = {k: v for k, v in (headers or {}).items() if k.lower() not in _DROP_HEADERS}
@@ -159,16 +166,20 @@ def _probe(item: Item) -> int:
 
 
 class TurboPool:
-    def __init__(self, workers: int = 8, max_active: int = 3, cancelled=None, on_bytes=None, on_done=None):
+    def __init__(self, workers: int = 8, max_active: int = 3, cancelled=None, on_bytes=None, on_done=None,
+                 paused=None):
         self.workers = max(1, workers)
         self.max_active = max(1, max_active)
         self.cancelled = cancelled or (lambda: False)
+        self._pause_fn = paused or (lambda: False)   # job-level pause check (callable)
         self.on_bytes = on_bytes
         self.on_done = on_done
         self.items: list[Item] = []
         self.cond = threading.Condition()
         self._plock = threading.Lock()
         self.closed = False
+        self.stopped = False
+        self.paused_groups: set = set()              # per-group pause (set)
         self.threads: list[threading.Thread] = []
         self.in_flight = 0   # items not settled yet
 
@@ -181,7 +192,7 @@ class TurboPool:
 
     def add(self, item: Item) -> None:
         """Probe + pre-allocate (blocking, run it from the caller's thread), then queue for download."""
-        if self.cancelled():
+        if self._cancelled(item):
             raise Cancelled()
         total = _probe(item)
         cap = min(PIECE_MAX, item.piece_cap) if item.piece_cap else PIECE_MAX
@@ -200,6 +211,24 @@ class TurboPool:
         with self.cond:
             self.items.append(item)
             self.in_flight += 1
+            self.cond.notify_all()
+
+    def pause(self, group) -> None:
+        """Stop handing out new pieces for this group (in-flight pieces finish in a moment)."""
+        with self.cond:
+            self.paused_groups.add(group)
+
+    def resume(self, group) -> None:
+        with self.cond:
+            self.paused_groups.discard(group)
+            self.cond.notify_all()
+
+    def is_paused(self, group) -> bool:
+        return group in self.paused_groups
+
+    def shutdown(self) -> None:
+        with self.cond:
+            self.stopped = True
             self.cond.notify_all()
 
     def abort(self, item: Item, exc: Exception | None = None) -> None:
@@ -224,27 +253,35 @@ class TurboPool:
         for it in rest:  # cancelled mid-way: finish them off cleanly
             self.abort(it, Cancelled())
 
-    def busy(self) -> int:
+    def busy(self, group=None) -> int:
         with self.cond:
-            return self.in_flight
+            if group is None:
+                return self.in_flight
+            return sum(1 for it in self.items if it.group == group)
 
     # ---- internals ----
+    def _cancelled(self, it: Item) -> bool:
+        return bool(it.cancelled()) if it.cancelled else bool(self.cancelled())
+
     def _count(self, it: Item, n: int) -> None:
         with self._plock:
             it.bytes += n
-        if self.on_bytes:
-            self.on_bytes(it, n)
+        cb = it.on_bytes or self.on_bytes
+        if cb:
+            cb(it, n)
 
     def _pick(self):
-        best, seen = None, 0
+        """Fair-share: among the first `max_active` pending files of EVERY group, the least busy one."""
+        best, seen = None, {}
         for it in self.items:
-            if it.error is not None or it.next >= it.n:
+            if it.error is not None or it.next >= it.n or it.group in self.paused_groups:
                 continue
-            seen += 1
+            k = seen.get(it.group, 0)
+            if k >= self.max_active:
+                continue
+            seen[it.group] = k + 1
             if best is None or it.live < best.live:
                 best = it
-            if seen >= self.max_active:
-                break
         return best
 
     def _try_settle(self, it: Item) -> bool:
@@ -271,9 +308,10 @@ class TurboPool:
                 os.unlink(it.dest)
             except OSError:
                 pass
-        if self.on_done:
+        cb = it.on_done or self.on_done
+        if cb:
             try:
-                self.on_done(it)
+                cb(it)
             except Exception:
                 pass
 
@@ -283,7 +321,7 @@ class TurboPool:
             while True:
                 with self.cond:
                     while True:
-                        if self.cancelled():
+                        if self.stopped or self.cancelled():
                             return
                         it = self._pick()
                         if it is not None:
@@ -313,12 +351,17 @@ class TurboPool:
         finally:
             conns.close()
 
+    def _wait_pause(self) -> None:
+        while self._pause_fn() and not self.cancelled() and not self.stopped:
+            time.sleep(0.25)
+
     def _piece(self, it: Item, idx: int, conns: _Conns) -> None:
         start = idx * it.piece
         end = min(it.size, start + it.piece) - 1
         for attempt in range(6):
-            if self.cancelled() or it.error is not None:
+            if self._cancelled(it) or it.error is not None:
                 raise Cancelled()
+            self._wait_pause()
             got, r, ok = 0, None, False
             it.pst[idx], it.pgot[idx] = 1, 0
             try:
@@ -337,7 +380,8 @@ class TurboPool:
                     got += len(buf)
                     it.pgot[idx] = got
                     self._count(it, len(buf))
-                    if self.cancelled() or it.error is not None:
+                    self._wait_pause()
+                    if self._cancelled(it) or it.error is not None:
                         raise Cancelled()
                 if r.will_close:
                     conns.drop(r._tb_key)
