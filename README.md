@@ -1,6 +1,6 @@
 # YouTube Downloader
 
-Download **single videos, multiple videos, or full playlists** from YouTube — either through a clean **web UI** (`webapp.py`) or the classic **CLI** (`youtube_playlist_downloader.py`). Live progress, pause/resume/cancel, auto‑ZIP for playlists, and light/dark theme in the web UI.
+Download **single videos, multiple videos, or full playlists** from YouTube — either through a clean **web UI** (`webapp.py`) or the classic **CLI** (`youtube_playlist_downloader.py`). The web UI can preview a video without saving it, select preview quality while keeping the best available audio, monitor multiple jobs, and pause/resume/cancel downloads.
 
 ---
 
@@ -26,7 +26,7 @@ Download **single videos, multiple videos, or full playlists** from YouTube — 
 
 ## 1. What it can do
 
-- **Web UI** (`webapp.py`) — minimal light/dark themed browser interface, drag‑in cookies, live progress %, speed & ETA, one‑click download of finished files or playlist ZIP.
+- **Web UI** (`webapp.py`) — browser-based preview player, drag‑in cookies, live progress %, speed & ETA, up to two server downloads, and one‑click download of finished files or playlist ZIP. Local saves have their own progress and pause/resume controls when the browser supports ranged downloads.
 - **CLI** (`youtube_playlist_downloader.py`) — 3 modes: single video, multiple videos, full playlist.
 - Auto‑detects best resolution list from YouTube.
 - Bundles multi‑file jobs into a **single ZIP**.
@@ -162,8 +162,11 @@ Then open <http://localhost:8000>. Workflow:
 1. **Cookies** → upload your `cookies.txt` (or use the button to browse).
 2. **URL** → paste a video or playlist link, hit **Fetch**.
 3. Pick **resolution** + **format** (mp4 / mp3).
-4. Hit **Download**. Watch the live progress bar (%, speed, ETA).
-5. When done, click the download link. Playlists arrive as one **ZIP**.
+4. Choose **Preview selected** to watch without saving, or hit **Download**. Preview quality is adjustable in the player; audio uses the best available source.
+5. Watch the live progress bar (%, speed, ETA). Pause/resume, cancel, or start another download; the **Downloads** panel keeps server jobs visible. The local-save panel shows transfer progress and per-file pause/resume.
+6. When done, click the download link. Playlists arrive as one **ZIP**.
+
+Live preview packages supported video pages, direct video files, and HLS links into temporary, seekable HLS segments. The player starts in **Auto** quality based on available bandwidth, and switches renditions without resetting the playhead. Audio uses the best available source and is preserved losslessly in the preview stream. Temporary files are removed when the player closes or the session expires. ZIP archives and sites that yt-dlp cannot inspect are not playable previews.
 
 Extras in the web UI:
 - 🌙 / ☀ toggle top‑right — switches between **light** and **dark** theme, remembers your choice.
