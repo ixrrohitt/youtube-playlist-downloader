@@ -1,3 +1,9 @@
+# [upgrade-v6]
+# [fix-v7]
+# [upgrade-v5]
+# [upgrade-v4]
+# [upgrade-v3]
+# [upgrade-v2]
 """
 3·4·5D — YouTube Downloader Web UI (single file, stdlib + yt-dlp).
 
@@ -249,7 +255,7 @@ def _sizes_from_formats(fm: list, dur) -> dict:
     asz = _fsize(best_a, dur) if best_a else 0
     by: dict = {}
     for f in fm:
-        h = f.get("height")
+        h = _height(f)
         if not h or f.get("vcodec") in (None, "none"):
             continue
         sz = _fsize(f, dur)
@@ -263,7 +269,7 @@ def _sizes_from_formats(fm: list, dur) -> dict:
 
 
 def _entry(info: dict, url: str = "") -> dict:
-    dur = info.get("duration")
+    dur = _info_duration(info)
     thumbs = info.get("thumbnails") or []
     th = info.get("thumbnail") or (thumbs[-1].get("url") if thumbs else None)
     sizes = _sizes_from_formats(info.get("formats") or [], dur)
@@ -430,6 +436,144 @@ def _spotify_api_rows(kind: str, sid: str, job_id: str | None) -> list | None:
     return rows
 
 
+_SP_PF = "https://api-partner.spotify.com/pathfinder/v1/query"
+_SP_V1 = "https://api.spotify.com/v1"
+_SP_WEB = "https://open.spotify.com/"
+
+
+def _sp_json(url: str, tok: str, body=None):
+    import urllib.request
+    h = {"Authorization": "Bearer " + tok, "Accept": "application/json", "User-Agent": _UA,
+         "Origin": "https://open.spotify.com", "Referer": "https://open.spotify.com/", "app-platform": "WebPlayer"}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        h["Content-Type"] = "application/json;charset=UTF-8"
+    with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=h), timeout=20) as r:
+        return json.loads(r.read().decode("utf-8", "ignore"))
+
+
+def _sp_call(url: str, tok: str, body=None):
+    import urllib.error
+    for k in range(5):
+        try:
+            return _sp_json(url, tok, body)
+        except urllib.error.HTTPError as e:
+            if e.code == 429 and k < 4:
+                time.sleep(min(int(e.headers.get("Retry-After") or 2), 8))
+                continue
+            raise
+
+
+def _sp_hash():
+    """Persisted-query hash of 'fetchPlaylist' from the web-player bundle (Spotify changes it now and then)."""
+    try:
+        html = _fetch_text(_SP_WEB)
+        urls = re.findall(r'https://[^"\s\']+?\.js', html)
+        urls = [u for u in urls if "web-player" in u] or urls
+        for u in urls[:8]:
+            try:
+                txt = _fetch_text(u, limit=14 << 20)
+            except Exception:
+                continue
+            m = re.search(r'fetchPlaylist["\']\s*,\s*["\']query["\']\s*,\s*["\']([0-9a-f]{64})', txt)
+            if m:
+                return m.group(1)
+    except Exception:
+        pass
+    return None
+
+
+def _sp_pathfinder_rows(sid: str, tok: str, job_id):
+    """Whole playlist through the web-player's own query (what open.spotify.com does), 100 per page."""
+    if not tok:
+        return None
+    h = _cached(("sphash",), 21600, _sp_hash)
+    if not h:
+        if job_id:
+            _job_log(job_id, "Web-player query hash not found (Spotify changed its site).", "warn")
+        return None
+    rows, off, total = [], 0, None
+    while True:
+        body = {"operationName": "fetchPlaylist",
+                "variables": {"uri": f"spotify:playlist:{sid}", "offset": off, "limit": 100,
+                              "enableWatchFeedEntrypoint": False},
+                "extensions": {"persistedQuery": {"version": 1, "sha256Hash": h}}}
+        try:
+            js = _sp_call(_SP_PF, tok, body)
+            if js.get("errors"):
+                raise RuntimeError(str(js["errors"])[:160])
+        except Exception:
+            if rows:
+                break
+            raise
+        pl = _dig(js, "data", "playlistV2", "content")
+        items = pl.get("items") or []
+        total = pl.get("totalCount") or total
+        for it in items:
+            d = _dig(it, "itemV2", "data")
+            if not d.get("name") or d.get("__typename") not in (None, "Track"):
+                continue
+            arts = ", ".join(((a or {}).get("profile") or {}).get("name", "")
+                             for a in (_dig(d, "artists").get("items") or []))
+            rows.append({"title": d["name"], "subtitle": arts,
+                         "duration": _dig(d, "trackDuration").get("totalMilliseconds") or 0})
+        off += len(items)
+        if job_id:
+            _job_log(job_id, f"Reading playlist... {len(rows)}/{total or '?'}")
+        if not items or (total and off >= total):
+            break
+    if total and len(rows) < total and job_id:
+        _job_log(job_id, f"Got {len(rows)} of {total} (the rest are unavailable or local files).", "warn")
+    return rows or None
+
+
+def _sp_v1_rows(sid: str, tok: str, job_id):
+    """Public Web API with the anonymous token that the embed page hands out."""
+    if not tok:
+        return None
+    url, rows = f"{_SP_V1}/playlists/{sid}/tracks?limit=100", []
+    while url:
+        try:
+            js = _sp_call(url, tok)
+        except Exception:
+            if rows:
+                break
+            raise
+        for it in js.get("items") or []:
+            tr = it.get("track") or it.get("item")
+            if not tr or tr.get("type") not in (None, "track") or not tr.get("name"):
+                continue
+            rows.append({"title": tr["name"], "subtitle": ", ".join(a.get("name", "") for a in (tr.get("artists") or [])),
+                         "duration": tr.get("duration_ms") or 0})
+        url = js.get("next")
+        if job_id:
+            _job_log(job_id, f"Reading playlist... {len(rows)}/{js.get('total') or '?'}")
+    return rows or None
+
+
+def _spotify_more(kind: str, sid: str, tok: str, have: int, job_id):
+    """The embed page stops at 100 tracks: try every route to the full list, first one that works wins."""
+    layers = []
+    if kind == "playlist":
+        layers = [("web-player query", lambda: _sp_pathfinder_rows(sid, tok, job_id)),
+                  ("web API (embed token)", lambda: _sp_v1_rows(sid, tok, job_id)),
+                  ("spotapi", lambda: _spotapi_rows(sid, job_id))]
+    layers.append(("official API", lambda: _spotify_api_rows(kind, sid, job_id) if _spotify_token() else None))
+    for name, fn in layers:
+        try:
+            rows = fn()
+        except Exception as ex:  # noqa: BLE001
+            if job_id:
+                _job_log(job_id, f"Spotify route '{name}' failed: {type(ex).__name__}: {str(ex)[:110]}", "warn")
+            continue
+        if rows and len(rows) > have:
+            if job_id:
+                _job_log(job_id, f"Spotify route '{name}': {len(rows)} tracks.", "ok")
+            return rows
+    return None
+
+
 def _spotify_probe(url: str, job_id: str | None = None, limit: int = 200) -> dict:
     # Spotify streams are DRM-protected, so we read track names from the public embed page
     # and download each song's audio from YouTube (search "Artist - Title").
@@ -447,7 +591,9 @@ def _spotify_probe(url: str, job_id: str | None = None, limit: int = 200) -> dic
     m = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', html, re.S)
     if not m:
         raise ValueError("Could not read this Spotify link (private, or Spotify changed its page format).")
-    ent = _dig(json.loads(m.group(1)), "props", "pageProps", "state", "data", "entity")
+    nd = json.loads(m.group(1))
+    ent = _dig(nd, "props", "pageProps", "state", "data", "entity")
+    emb_tok = str(_dig(nd, "props", "pageProps", "state", "settings", "session").get("accessToken") or "")
     cover = ""
     srcs = (ent.get("coverArt") or {}).get("sources") or (ent.get("visualIdentity") or {}).get("image") or []
     if srcs:
@@ -455,9 +601,7 @@ def _spotify_probe(url: str, job_id: str | None = None, limit: int = 200) -> dic
     rows = ent.get("trackList") or []
     capped = kind != "track" and len(rows) >= 100
     if capped:
-        more = _spotapi_rows(sid, job_id) if kind == "playlist" else None
-        if not more or len(more) <= len(rows):
-            more = _spotify_api_rows(kind, sid, job_id) if _spotify_token() else more
+        more = _spotify_more(kind, sid, emb_tok, len(rows), job_id)
         if more and len(more) > len(rows):
             rows, capped = more, False
             if job_id:
@@ -467,7 +611,7 @@ def _spotify_probe(url: str, job_id: str | None = None, limit: int = 200) -> dic
                  "subtitle": ", ".join(a.get("name", "") for a in (ent.get("artists") or [])),
                  "duration": ent.get("duration")}]
     videos = []
-    for t in rows[:max(limit, 1000)]:
+    for t in rows[:5000]:
         title = (t.get("title") or "").strip()
         artist = (t.get("subtitle") or "").replace("\xa0", " ").strip()
         if not title:
@@ -519,9 +663,20 @@ def _spotify_many(urls: list, cookies_file: str | None, job_id: str) -> dict:
             "urls": [v["url"] for v in videos], "videos": videos, "resolutions": res}
 
 
+_PL_ENTRIES: dict = {}   # playlist url -> (time, [{"url","title"}]) : the list fetched once, reused by the download
+
+
+def _pl_store(url: str, ents: list) -> None:
+    _PL_ENTRIES[url] = (time.time(), ents)
+    if len(_PL_ENTRIES) > 30:
+        for k in sorted(_PL_ENTRIES, key=lambda k: _PL_ENTRIES[k][0])[:len(_PL_ENTRIES) - 30]:
+            _PL_ENTRIES.pop(k, None)
+
+
 def probe_url(url: str, cookies_file: str | None, limit: int = 200, job_id: str | None = None) -> dict:
     opts = {"quiet": True, "skip_download": True, "extract_flat": "in_playlist",
-            "socket_timeout": 20, "retries": 3, "extractor_retries": 3, "ignoreerrors": False}
+            "socket_timeout": 20, "retries": 3, "extractor_retries": 3, "ignoreerrors": False,
+            "playlistend": limit}
     if cookies_file:
         opts["cookiefile"] = cookies_file
     if job_id:
@@ -534,6 +689,7 @@ def probe_url(url: str, cookies_file: str | None, limit: int = 200, job_id: str 
     is_playlist = bool(info.get("_type") == "playlist" or info.get("entries"))
     videos = []
     if is_playlist:
+        store = []
         for e in (info.get("entries") or [])[:limit]:
             if not e:
                 continue
@@ -541,10 +697,13 @@ def probe_url(url: str, cookies_file: str | None, limit: int = 200, job_id: str 
             if vu and not vu.startswith("http"):
                 vu = f"https://www.youtube.com/watch?v={vu}"
             videos.append(_entry(e, vu))
+            store.append({"url": vu, "title": e.get("title")})
+        if store:
+            _pl_store(url, store)
     else:
         videos.append(_entry(info, url))
-    res = sorted({f["height"] for f in (info.get("formats") or [])
-                  if f.get("height") and f.get("vcodec") != "none"}) or _DEF_RES
+    res = sorted({_height(f) for f in (info.get("formats") or [])
+                  if _height(f) and f.get("vcodec") != "none"}) or _DEF_RES
     if job_id:
         _job_log(job_id, f"Found {len(videos)} item(s). Sizes ready.", "ok")
     return {"title": title, "is_playlist": is_playlist, "videos": videos, "resolutions": res}
@@ -561,8 +720,10 @@ def _probe_many(urls: list, cookies_file: str | None, job_id: str) -> dict:
                     "retries": 2, "extractor_retries": 2, "logger": YtdlpJobLogger(job_id)}
             if cookies_file:
                 opts["cookiefile"] = cookies_file
-            with YoutubeDL(opts) as ydl:
-                e = _entry(ydl.extract_info(u, download=False), u)
+            def _grab():
+                with YoutubeDL(opts) as ydl:
+                    return _entry(ydl.extract_info(u, download=False), u)
+            e = dict(_cached(("one", u, cookies_file or ""), 600, _grab))
         except Exception as ex:
             _job_log(job_id, f"Could not read {u[:60]}: {str(ex)[:80]}", "warn")
             e = {"title": u, "url": u, "duration": None, "thumbnail": None, "sizes": {}, "est": False, "audio": None}
@@ -571,7 +732,7 @@ def _probe_many(urls: list, cookies_file: str | None, job_id: str) -> dict:
         _job_log(job_id, f"Read {count[0]}/{len(urls)}: {e['title'][:60]}", "ok")
         return e
 
-    with ThreadPoolExecutor(max_workers=4) as ex:
+    with ThreadPoolExecutor(max_workers=6) as ex:
         videos = list(ex.map(one, urls))
     res = sorted({int(h) for v in videos for h in v["sizes"]}) or _DEF_RES
     return {"title": f"{len(videos)} videos", "is_playlist": False, "mode": "multiple", "urls": urls,
@@ -598,7 +759,8 @@ def run_probe(job_id: str) -> None:
         else:
             playlist = _is_playlist_url(urls[0])
             _job_update(job_id, progress=40, stage="Reading playlist" if playlist else "Reading video")
-            info = probe_url(urls[0], cookies_file, job_id=job_id)
+            info = dict(_cached(("probe", urls[0], cookies_file or ""), 1700,
+                                lambda: probe_url(urls[0], cookies_file, job_id=job_id)))
             info["mode"] = "playlist" if (playlist or info.get("is_playlist")) else "single"
             info["urls"] = urls
         _job_update(job_id, status="probe_done", stage="Ready", progress=100, probe=info)
@@ -685,6 +847,7 @@ def _items_view(j: dict) -> list:
 # ---------------- download worker ----------------
 def _make_progress_hook(job_id: str):
     def hook(d: dict) -> None:
+        _wait_if_paused(job_id)
         fin = d.get("status") == "finished"
         with JOBS_LOCK:
             j = JOBS.get(job_id)
@@ -809,9 +972,9 @@ def _expand_items(spec: str, total: int) -> list:
 
 def _worker_count(n_items: int) -> int:
     try:
-        w = int(os.environ.get("DL_WORKERS") or 4)
+        w = int(os.environ.get("DL_WORKERS") or 6)
     except ValueError:
-        w = 4
+        w = 6
     return max(1, min(w, 8, n_items))
 
 
@@ -938,15 +1101,22 @@ def _ff(args: list) -> None:
         raise RuntimeError((tail[-1] if tail else "ffmpeg failed")[:160])
 
 
-def _turbo_download(job_id: str, opts: dict, targets: list, mode: str, job: dict, out_dir: Path,
-                    cookies: str, media: str, aq: str):
-    """Fast path: yt-dlp only RESOLVES the direct stream URLs; turbodl downloads them over many parallel
-    connections (shared by all files), then ffmpeg merges / converts. Returns the [(target, outtmpl)] that
-    still need the normal yt-dlp path, or None when turbo can't be used at all."""
-    from concurrent.futures import ThreadPoolExecutor
-    default_tmpl = str(out_dir / "%(title)s.%(ext)s")
-    work: list = []
-    if mode == "playlist":
+def _prep_workers() -> int:
+    try:
+        n = int(os.environ.get("TURBO_PREP") or 6)
+    except ValueError:
+        n = 6
+    return max(1, min(n, 12))
+
+
+def _playlist_work(job_id: str, job: dict, url: str, out_dir: Path, cookies: str) -> list:
+    """[(video url, outtmpl, title)] of the selected playlist items. Uses the list fetched earlier
+    (no second fetch); only when it is missing/old does it read the playlist again."""
+    hit = _PL_ENTRIES.get(url)
+    ents = hit[1] if hit and time.time() - hit[0] < 10800 else None
+    if ents:
+        _job_log(job_id, f"Playlist list reused from cache ({len(ents)} items): no second fetch.", "ok")
+    else:
         ck = _cookie_copy(cookies, job_id, "pl")
         fo = {"quiet": True, "skip_download": True, "extract_flat": "in_playlist", "socket_timeout": 30,
               "retries": 3, "extractor_retries": 3, "logger": YtdlpJobLogger(job_id)}
@@ -954,32 +1124,96 @@ def _turbo_download(job_id: str, opts: dict, targets: list, mode: str, job: dict
             fo["cookiefile"] = ck
         try:
             with YoutubeDL(fo) as ydl:
-                pl = ydl.extract_info(targets[0], download=False) or {}
+                pl = ydl.extract_info(url, download=False) or {}
         finally:
             if ck:
                 Path(ck).unlink(missing_ok=True)
-        ents = [e for e in (pl.get("entries") or []) if e]
-        if not ents:
-            return None
-        w = len(str(len(ents)))
-        for i in _expand_items(job.get("playlist_items") or "", len(ents)):
-            if not 1 <= i <= len(ents):
+        ents = []
+        for e in (pl.get("entries") or []):
+            if not e:
                 continue
-            e = ents[i - 1]
             vu = e.get("url") or e.get("webpage_url") or ""
             if vu and not vu.startswith("http"):
                 vu = f"https://www.youtube.com/watch?v={vu}"
-            if vu:
-                work.append((vu, str(out_dir / f"{str(i).zfill(w)} - %(title)s.%(ext)s"),
-                             e.get("title") or vu.split("//", 1)[-1][:60]))
-    else:
+            ents.append({"url": vu, "title": e.get("title")})
+        if ents:
+            _pl_store(url, ents)
+    if not ents:
+        return []
+    wd = len(str(len(ents)))
+    work, seen = [], set()
+    for i in _expand_items(job.get("playlist_items") or "", len(ents)):
+        if not 1 <= i <= len(ents):
+            continue
+        e = ents[i - 1]
+        vu = e["url"]
+        if not vu or vu in seen:
+            continue
+        seen.add(vu)
+        work.append((vu, str(out_dir / f"{str(i).zfill(wd)} - %(title)s.%(ext)s"),
+                     e.get("title") or vu.split("//", 1)[-1][:60]))
+    return work
+
+
+def _resolve_streams(t: str, tmpl: str, opts: dict, ck: str, job_id: str) -> dict:
+    """yt-dlp resolves the direct stream URLs ONCE (result is cached by the caller)."""
+    eo = {"format": opts["format"], "outtmpl": tmpl, "quiet": True, "no_warnings": True,
+          "noplaylist": True, "skip_download": True, "socket_timeout": 30, "retries": 5,
+          "extractor_retries": 5, "trim_file_name": 150, "ignoreerrors": False,
+          "logger": YtdlpJobLogger(job_id)}
+    for k in ("format_sort", "merge_output_format"):
+        if opts.get(k):
+            eo[k] = opts[k]
+    if ck:
+        eo["cookiefile"] = ck
+    with YoutubeDL(eo) as ydl:
+        info = ydl.extract_info(t, download=False)
+        if info and info.get("_type") == "playlist":  # e.g. ytsearch1:
+            es = [e for e in (info.get("entries") or []) if e]
+            info = es[0] if es else None
+        if not info:
+            raise _NoTurbo("nothing resolved")
+        final = ydl.prepare_filename(info)
+        fm = info.get("requested_formats") or [info]
+        for f in fm:
+            if info.get("is_live") or f.get("protocol") not in ("https", "http") \
+                    or not f.get("url") or f.get("fragments"):
+                raise _NoTurbo(f"{f.get('protocol') or 'unknown'} stream")
+        jar = getattr(ydl, "cookiejar", None)
+        heads, slim = [], []
+        for f in fm:
+            h = dict(f.get("http_headers") or info.get("http_headers") or {})
+            if jar is not None and not any(k.lower() == "cookie" for k in h):
+                try:
+                    c = jar.get_cookie_header(f["url"])
+                    if c:
+                        h["Cookie"] = c
+                except Exception:
+                    pass
+            heads.append(h)
+            slim.append({k: f.get(k) for k in ("url", "ext", "format_id", "vcodec", "acodec", "abr",
+                                               "filesize", "filesize_approx", "downloader_options")})
+    return {"final": final, "fm": slim, "heads": heads}
+
+
+def _turbo_download(job_id: str, opts: dict, targets: list, mode: str, job: dict, out_dir: Path,
+                    cookies: str, media: str, aq: str, work: list | None = None):
+    """Fast path: yt-dlp only RESOLVES the direct stream URLs; turbodl downloads them over many parallel
+    connections (shared by all files), then ffmpeg merges / converts. Returns the [(target, outtmpl)] that
+    still need the normal yt-dlp path, or None when turbo can't be used at all."""
+    from concurrent.futures import ThreadPoolExecutor
+    default_tmpl = str(out_dir / "%(title)s.%(ext)s")
+    if work is None:
+        if mode == "playlist":
+            return None  # caller could not build the item list: standard path handles the playlist
+        work = []
         for t in targets:
-            tm = default_tmpl
+            tm, nm = default_tmpl, t.split("//", 1)[-1][:60]
             if t.startswith("ytsearch"):  # same naming as the standard path: Spotify "Artist - Title"
                 q = re.sub(r"\s+audio$", "", t.split(":", 1)[1])
                 nm = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", q).strip(" .")[:150] or "track"
                 tm = str(out_dir / (nm + ".%(ext)s"))
-            work.append((t, tm, nm if t.startswith("ytsearch") else t.split("//", 1)[-1][:60]))
+            work.append((t, tm, nm))
     if not work:
         return None
 
@@ -1104,15 +1338,16 @@ def _turbo_download(job_id: str, opts: dict, targets: list, mode: str, job: dict
             with lk:
                 leftover.append((T.target, T.tmpl))
 
-    ex_post = ThreadPoolExecutor(max_workers=2)
+    ex_post = ThreadPoolExecutor(max_workers=max(2, min(4, os.cpu_count() or 2)))
 
     def on_done(it):
         T = it.tag
         if T.release(1, it.error):
             ex_post.submit(finish, T)
 
-    pool = turbodl.TurboPool(workers=workers, max_active=int(os.environ.get("TURBO_ACTIVE") or 3),
-                             cancelled=cancelled, on_bytes=on_bytes, on_done=on_done)
+    pool = turbodl.TurboPool(workers=workers, max_active=int(os.environ.get("TURBO_ACTIVE") or 4),
+                             cancelled=cancelled, on_bytes=on_bytes, on_done=on_done,
+                             paused=lambda: bool((JOBS.get(job_id) or {}).get("paused")))
 
     def drop_pending(idx):
         with JOBS_LOCK:
@@ -1128,40 +1363,10 @@ def _turbo_download(job_id: str, opts: dict, targets: list, mode: str, job: dict
         ck = _cookie_copy(cookies, job_id, "x" + uuid.uuid4().hex[:6])
         T = None
         try:
-            eo = {"format": opts["format"], "outtmpl": tmpl, "quiet": True, "no_warnings": True,
-                  "noplaylist": True, "skip_download": True, "socket_timeout": 30, "retries": 5,
-                  "extractor_retries": 5, "trim_file_name": 150, "ignoreerrors": False,
-                  "logger": YtdlpJobLogger(job_id)}
-            for k in ("format_sort", "merge_output_format"):
-                if opts.get(k):
-                    eo[k] = opts[k]
-            if ck:
-                eo["cookiefile"] = ck
-            with YoutubeDL(eo) as ydl:
-                info = ydl.extract_info(t, download=False)
-                if info and info.get("_type") == "playlist":  # e.g. ytsearch1:
-                    es = [e for e in (info.get("entries") or []) if e]
-                    info = es[0] if es else None
-                if not info:
-                    raise _NoTurbo("nothing resolved")
-                final = ydl.prepare_filename(info)
-                fm = info.get("requested_formats") or [info]
-                for f in fm:
-                    if info.get("is_live") or f.get("protocol") not in ("https", "http") \
-                            or not f.get("url") or f.get("fragments"):
-                        raise _NoTurbo(f"{f.get('protocol') or 'unknown'} stream")
-                jar = getattr(ydl, "cookiejar", None)
-                heads = []
-                for f in fm:
-                    h = dict(f.get("http_headers") or info.get("http_headers") or {})
-                    if jar is not None and not any(k.lower() == "cookie" for k in h):
-                        try:
-                            c = jar.get_cookie_header(f["url"])
-                            if c:
-                                h["Cookie"] = c
-                        except Exception:
-                            pass
-                    heads.append(h)
+            key = ("rsv", t, tmpl, opts["format"], tuple(opts.get("format_sort") or ()),
+                   opts.get("merge_output_format") or "", cookies or "")
+            R = _cached(key, 1500, lambda: _resolve_streams(t, tmpl, opts, ck, job_id))
+            final, fm, heads = R["final"], R["fm"], R["heads"]
             base = os.path.splitext(final)[0]
             T = _TT(t, tmpl, final)
             T.order = idx
@@ -1211,7 +1416,7 @@ def _turbo_download(job_id: str, opts: dict, targets: list, mode: str, job: dict
 
     pool.start()
     try:
-        with ThreadPoolExecutor(max_workers=max(1, min(4, len(work)))) as ex:
+        with ThreadPoolExecutor(max_workers=max(1, min(_prep_workers(), len(work)))) as ex:
             list(ex.map(prep, enumerate(work)))
     finally:
         pool.close()
@@ -1290,18 +1495,32 @@ def run_download(job_id: str) -> None:
                                                 "--summary-interval=0", "--allow-overwrite=true"]
             _job_log(job_id, "aria2c detected: turbo mode for multi-file job.")
 
+        dl_mode, pw, tmpl_map = mode, None, None
+        if mode == "playlist":  # list was fetched once during "Fetch": reuse it, never re-read per worker
+            try:
+                pw = _playlist_work(job_id, job, targets[0], out_dir, cookies)
+            except DownloadCancelled:
+                raise
+            except Exception as ex:  # noqa: BLE001
+                _job_log(job_id, f"Playlist list unavailable ({str(ex)[:80]}); old path.", "warn")
+            if pw:
+                targets, dl_mode = [x[0] for x in pw], "multiple"
+                tmpl_map = {x[0]: x[1] for x in pw}
+                opts.pop("playlist_items", None)
+                opts["noplaylist"] = True
+                planned = len(pw)
         _job_update(job_id, stage="Downloading", total_items=planned)
         leftovers = None  # None = turbo not used; list = items turbo could not do
         if turbodl and os.environ.get("TURBO_SERVER", "1") != "0":
             try:
-                leftovers = _turbo_download(job_id, opts, targets, mode, job, out_dir, cookies, media, aq)
+                leftovers = _turbo_download(job_id, opts, targets, dl_mode, job, out_dir, cookies, media, aq, pw)
             except DownloadCancelled:
                 raise
             except Exception as ex:  # noqa: BLE001
                 _job_log(job_id, f"Turbo engine not used ({str(ex)[:80]}); standard downloader instead.", "warn")
                 leftovers = None
         if leftovers is None:
-            _run_parallel(job_id, opts, targets, mode, planned, out_dir, cookies)
+            _run_parallel(job_id, opts, targets, dl_mode, planned, out_dir, cookies, tmpl_map)
         elif leftovers:
             o2 = {k: v for k, v in opts.items() if k != "playlist_items"}
             o2["noplaylist"] = True
@@ -1364,6 +1583,523 @@ def run_download(job_id: str) -> None:
         _job_log(job_id, m, "error")
 
 
+# ---------------- watch (stream without downloading) + cache + pause ----------------
+STREAMS: dict = {}
+_CACHE: dict = {}
+_CACHE_LOCK = threading.Lock()
+
+
+def _cached(key, ttl, fn):
+    """Tiny TTL cache so re-fetching the same link is instant."""
+    now = time.time()
+    with _CACHE_LOCK:
+        for k in [k for k, (t, _v) in _CACHE.items() if now - t > 1800]:
+            _CACHE.pop(k, None)
+        hit = _CACHE.get(key)
+        if hit and now - hit[0] < ttl:
+            return hit[1]
+    val = fn()
+    with _CACHE_LOCK:
+        _CACHE[key] = (time.time(), val)
+    return val
+
+
+STREAM_META: dict = {}
+_PROTOS = ("https", "http", "m3u8", "m3u8_native")
+_DIRECT = r"\.(mp4|m4v|mov|webm|mkv|avi|flv|ts|m3u8|mp3|m4a|aac|ogg|opus|wav|flac)(\?|#|$)"
+
+
+def _stream_put(url: str, headers: dict, **meta) -> str:
+    now = time.time()
+    for k in [k for k, v in list(STREAMS.items()) if now - v[2] > 18000]:
+        STREAMS.pop(k, None)
+        STREAM_META.pop(k, None)
+    tok = uuid.uuid4().hex[:16]
+    STREAMS[tok] = (url, headers, now)
+    STREAM_META[tok] = meta
+    return tok
+
+
+def _fam(vc, ext=""):
+    vc = (vc or "").lower()
+    if vc.startswith(("avc", "h264")):
+        return "avc1"
+    if vc.startswith(("vp9", "vp09")):
+        return "vp9"
+    if vc.startswith(("av01", "av1")):
+        return "av1"
+    if vc.startswith(("hvc", "hev", "h265")):
+        return "hevc"
+    if not vc and ext in ("mp4", "m4v", "mov"):
+        return "avc1"
+    return "other"
+
+
+HLS_URLS: set = set()
+_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+       "Chrome/124.0 Safari/537.36")
+_MEDIA_ABS = re.compile(r"(?:https?:)?//[^\s\x22\x27<>\\]+?\.(?:m3u8|mpd|mp4|webm|mkv|mov|m4v)(?:\?[^\s\x22\x27<>\\]*)?", re.I)
+_MEDIA_REL = re.compile(r"[\x22\x27]([\w./%~+-]+\.(?:m3u8|mpd|mp4|webm|mkv|mov|m4v)(?:\?[^\x22\x27<>\s]*)?)[\x22\x27]", re.I)
+_IFRAME = re.compile(r"<iframe[^>]+src=[\x22\x27]([^\x22\x27]+)", re.I)
+
+
+def _is_hls(u: str) -> bool:
+    return u in HLS_URLS or ".m3u8" in u.lower()
+
+
+def _height(f: dict) -> int:
+    """Height from the format itself, else from 'resolution' / notes / ids, else from width."""
+    h = f.get("height")
+    if h:
+        return int(h)
+    for s in (f.get("resolution"), f.get("format_note"), f.get("format"), f.get("format_id")):
+        s = str(s or "")
+        m = re.search(r"(\d{3,4})x(\d{3,4})", s)
+        if m:
+            return int(m.group(2))
+        m = re.search(r"(?<!\d)(\d{3,4})p", s)
+        if m:
+            return int(m.group(1))
+    return int(f["width"] * 9 / 16) if f.get("width") else 0
+
+
+def _hdr_str(h) -> str:
+    return "".join(f"{k}: {x}\r\n" for k, x in (h or {}).items()
+                   if k.lower() not in ("accept-encoding", "range", "host"))
+
+
+def _probe_media(url: str, headers=None) -> dict:
+    """ffmpeg reads the stream header: duration, size, codec, audio tracks ({} when unreadable)."""
+    def run():
+        import subprocess
+        if not _FFMPEG:
+            return {}
+        cmd = [_FFMPEG, "-hide_banner", "-nostdin"]
+        if _is_hls(url):
+            cmd += ["-allowed_extensions", "ALL"]
+        hs = _hdr_str(headers)
+        if hs:
+            cmd += ["-headers", hs]
+        cmd += ["-i", url]
+        try:
+            t = subprocess.run(cmd, capture_output=True, text=True, errors="ignore", timeout=25).stderr or ""
+        except Exception:
+            return {}
+        out: dict = {}
+        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", t)
+        if m:
+            out["duration"] = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+        m = re.search(r"Video:\s*(\w+).*?(\d{2,5})x(\d{2,5})", t)
+        if m:
+            out.update(vcodec=m.group(1).lower(), width=int(m.group(2)), height=int(m.group(3)))
+        out["audios"] = [{"lang": m.group(1) or "", "codec": m.group(2)} for m in re.finditer(
+            r"Stream #\d+:\d+(?:\[[^\]]*\])?(?:\((\w+)\))?[^\n]*?: Audio: (\w+)", t)]
+        out["audio"] = bool(out["audios"])
+        m = re.search(r"bitrate:\s*(\d+)\s*kb/s", t)
+        if m:
+            out["tbr"] = int(m.group(1))
+        return out
+    return _cached(("ffp", url), 3600, run)
+
+
+def _info_duration(info: dict, probe: bool = True):
+    d = info.get("duration")
+    if d:
+        return d
+    fl = info.get("formats") or []
+    ds = [f.get("duration") for f in fl if f.get("duration")]
+    if ds:
+        return max(ds)
+    for f in fl:
+        fr = f.get("fragments")
+        if fr and all(isinstance(x, dict) and x.get("duration") for x in fr):
+            return sum(x["duration"] for x in fr)
+    if probe and fl and not info.get("is_live"):
+        c = sorted([f for f in fl if f.get("url") and f.get("protocol") in _PROTOS],
+                   key=lambda f: (_height(f) or 9999, f.get("tbr") or 0))
+        if c:
+            h = dict(c[0].get("http_headers") or info.get("http_headers") or {})
+            return _probe_media(c[0]["url"], h).get("duration")
+    return None
+
+
+def _fetch_text(u: str, ref=None, limit: int = 3 << 20) -> str:
+    import urllib.request
+    h = {"User-Agent": _UA, "Accept-Language": "en-US,en;q=0.9", "Accept-Encoding": "identity"}
+    if ref:
+        h["Referer"] = ref
+    with urllib.request.urlopen(urllib.request.Request(u, headers=h), timeout=15) as r:
+        return r.read(limit).decode("utf-8", "ignore")
+
+
+def _sniff(url: str):
+    """Scan a page (and up to 4 iframes) for media links: (page title, [urls], m3u8 first)."""
+    from urllib.parse import urljoin
+    st = {"title": ""}
+    found: list = []
+    seen: set = set()
+
+    def scan(page: str, ref=None, depth: int = 0) -> None:
+        try:
+            txt = _fetch_text(page, ref)
+        except Exception:
+            return
+        txt = (txt.replace("\\/", "/").replace("\\u0026", "&").replace("\\u002F", "/").replace("&amp;", "&"))
+        if not st["title"]:
+            m = re.search(r"<title[^>]*>(.*?)</title>", txt, re.I | re.S)
+            if m:
+                st["title"] = re.sub(r"\s+", " ", m.group(1)).strip()[:150]
+        for u in [m.group(0) for m in _MEDIA_ABS.finditer(txt)] + [m.group(1) for m in _MEDIA_REL.finditer(txt)]:
+            u = urljoin(page, u)
+            if u not in seen:
+                seen.add(u)
+                found.append(u)
+        if depth < 1:
+            for m in list(_IFRAME.finditer(txt))[:4]:
+                scan(urljoin(page, m.group(1)), page, depth + 1)
+
+    scan(url)
+    found.sort(key=lambda u: 0 if ".m3u8" in u.lower() else 1 if ".mpd" in u.lower() else 2)
+    return st["title"], found[:10]
+
+
+def _hls_expand(url: str, hd: dict):
+    """Master playlist -> variants (+ every audio rendition/language). None when it is a plain playlist."""
+    import urllib.request
+    from urllib.parse import urljoin
+    try:
+        req = urllib.request.Request(url, headers={**hd, "Accept-Encoding": "identity"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            txt = r.read(2 << 20).decode("utf-8", "ignore")
+    except Exception:
+        return None
+    if "#EXT-X-STREAM-INF" not in txt:
+        return None
+    lines = txt.splitlines()
+    media: dict = {}
+    for ln in lines:
+        if ln.startswith("#EXT-X-MEDIA") and "TYPE=AUDIO" in ln:
+            g = re.search(r'GROUP-ID="([^"]+)"', ln)
+            u = re.search(r'URI="([^"]+)"', ln)
+            if not (g and u):
+                continue
+            nm = re.search(r'(?<![\w-])NAME="([^"]*)"', ln)
+            lg = re.search(r'(?<![\w-])LANGUAGE="([^"]*)"', ln)
+            media.setdefault(g.group(1), []).append(
+                {"uri": urljoin(url, u.group(1)), "name": nm.group(1) if nm else "",
+                 "lang": lg.group(1) if lg else "", "default": "DEFAULT=YES" in ln})
+    subs = []
+    for ln in lines:
+        if ln.startswith("#EXT-X-MEDIA") and "TYPE=SUBTITLES" in ln:
+            su = re.search(r'URI="([^"]+)"', ln)
+            if su:
+                sn = re.search(r'(?<![\w-])NAME="([^"]*)"', ln)
+                sl = re.search(r'(?<![\w-])LANGUAGE="([^"]*)"', ln)
+                subs.append({"uri": urljoin(url, su.group(1)), "name": sn.group(1) if sn else "",
+                             "lang": sl.group(1) if sl else ""})
+    out = []
+    for i, ln in enumerate(lines):
+        if not ln.startswith("#EXT-X-STREAM-INF"):
+            continue
+        j = i + 1
+        while j < len(lines) and (not lines[j].strip() or lines[j].startswith("#")):
+            j += 1
+        if j >= len(lines):
+            continue
+        bw = re.search(r"(?<![\w-])BANDWIDTH=(\d+)", ln)
+        rs = re.search(r"RESOLUTION=(\d+)x(\d+)", ln)
+        cd = re.search(r'CODECS="([^"]+)"', ln)
+        au = re.search(r'AUDIO="([^"]+)"', ln)
+        rend = media.get(au.group(1), []) if au else []
+        dflt = next((r for r in rend if r["default"]), rend[0] if rend else None)
+        out.append({"url": urljoin(url, lines[j].strip()), "height": int(rs.group(2)) if rs else 0,
+                    "width": int(rs.group(1)) if rs else 0, "tbr": int(bw.group(1)) / 1000 if bw else 0,
+                    "codecs": cd.group(1) if cd else "", "audio_uri": dflt["uri"] if dflt else None,
+                    "audios": rend})
+    if out:
+        out[0]["subs"] = subs
+    return out or None
+
+
+def _hls_formats(vs: list, hd: dict) -> list:
+    out, seen = [], set()
+    for v in vs:
+        cl = [c for c in (v["codecs"] or "").split(",") if c]
+        vcodec = next((c for c in cl if not c.startswith("mp4a")), "avc1")
+        has_a = bool(v["audio_uri"]) or any(c.startswith("mp4a") for c in cl) or not cl
+        out.append({"url": v["url"], "protocol": "m3u8_native", "http_headers": hd, "ext": "mp4",
+                    "height": v["height"], "width": v["width"], "tbr": v["tbr"], "vcodec": vcodec,
+                    "acodec": "none" if v["audio_uri"] else ("mp4a.40.2" if has_a else "none")})
+        for r in v.get("audios") or []:
+            if r["uri"] in seen:
+                continue
+            seen.add(r["uri"])
+            out.append({"url": r["uri"], "protocol": "m3u8_native", "http_headers": hd, "ext": "m4a",
+                        "vcodec": "none", "acodec": "mp4a.40.2", "language": r["lang"] or None,
+                        "_name": r["name"], "language_preference": 10 if r["default"] else 0})
+    return out
+
+
+def _pseudo(u: str, hd: dict) -> list:
+    """One directly readable media URL -> a yt-dlp-style format dict (via ffmpeg probe)."""
+    p = _probe_media(u, hd)
+    if not (p.get("height") or p.get("duration") or p.get("audio")):
+        return []
+    vc = p.get("vcodec")
+    vcodec = ({"h264": "avc1", "hevc": "hvc1", "vp9": "vp9", "av1": "av01"}.get(vc, vc) if vc else "none")
+    return [{"url": u, "protocol": "m3u8_native" if _is_hls(u) else ("https" if u.startswith("https") else "http"),
+             "http_headers": hd, "ext": u.split("?")[0].rsplit(".", 1)[-1].lower()[:4],
+             "height": p.get("height") or 0, "width": p.get("width") or 0, "vcodec": vcodec,
+             "acodec": "mp4a.40.2" if p.get("audio") else "none", "duration": p.get("duration"),
+             "tbr": p.get("tbr") or 0}]
+
+
+def _fallback_watch(url: str, caps):
+    """yt-dlp could not read it: find the media links on the page ourselves."""
+    from concurrent.futures import ThreadPoolExecutor
+    if re.search(_DIRECT, url, re.I):
+        title, cands = url.split("?")[0].rsplit("/", 1)[-1], [url]
+    else:
+        title, cands = _sniff(url)
+    if not cands:
+        return None
+    hd = {"User-Agent": _UA, "Referer": url}
+    hls_subs: list = []
+
+    def expand(u: str) -> list:
+        try:
+            if re.search(r"\.m3u8(\?|#|$)", u, re.I):
+                vs = _hls_expand(u, hd)
+                if vs:
+                    hls_subs.extend(vs[0].get("subs") or [])
+                    return _hls_formats(vs, hd)
+            return _pseudo(u, hd)
+        except Exception:
+            return []
+
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        fmts = [f for r in ex.map(expand, cands[:8]) for f in r]
+    if not fmts:
+        return None
+    subt: dict = {}
+    for s_ in hls_subs:
+        subt.setdefault(s_["lang"] or s_["name"] or "und", []).append(
+            {"ext": "m3u8", "url": s_["uri"], "name": s_["name"]})
+    return _watch_info({"title": title or url, "duration": None, "formats": fmts, "http_headers": hd,
+                        "subtitles": subt}, None, set(caps))
+
+
+_FRAG = ("http_dash_segments", "http_dash_segments_generator", "ism")
+_LANG = {"en": "English", "eng": "English", "hi": "Hindi", "hin": "Hindi", "es": "Spanish", "spa": "Spanish",
+         "fr": "French", "fre": "French", "fra": "French", "de": "German", "ger": "German", "deu": "German",
+         "ja": "Japanese", "jpn": "Japanese", "ko": "Korean", "kor": "Korean", "ru": "Russian", "rus": "Russian",
+         "pt": "Portuguese", "por": "Portuguese", "it": "Italian", "ita": "Italian", "ar": "Arabic",
+         "ara": "Arabic", "ta": "Tamil", "tam": "Tamil", "te": "Telugu", "tel": "Telugu", "bn": "Bengali",
+         "ben": "Bengali", "mr": "Marathi", "mar": "Marathi", "pa": "Punjabi", "pan": "Punjabi", "ur": "Urdu",
+         "urd": "Urdu", "zh": "Chinese", "chi": "Chinese", "zho": "Chinese", "tr": "Turkish", "tur": "Turkish",
+         "id": "Indonesian", "ind": "Indonesian", "th": "Thai", "tha": "Thai", "vi": "Vietnamese",
+         "vie": "Vietnamese", "ml": "Malayalam", "mal": "Malayalam", "kn": "Kannada", "kan": "Kannada",
+         "gu": "Gujarati", "guj": "Gujarati"}
+
+
+def _lang_name(code) -> str:
+    c = (code or "").strip().lower()
+    return _LANG.get(c) or _LANG.get(c.split("-")[0]) or (code or "").upper()
+
+
+def _watch_info(info: dict, jar, caps, ck: str = "") -> dict:
+    nov = lambda c: c in (None, "none")  # noqa: E731
+    dur = _info_duration(info, probe=False)
+    page = info.get("webpage_url") or info.get("original_url") or ""
+    allf = info.get("formats") or []
+    fm = [f for f in allf if (f.get("url") and f.get("protocol") in _PROTOS)
+          or (f.get("protocol") in _FRAG and f.get("format_id") and page)]
+    if not fm and info.get("url") and info.get("protocol") in _PROTOS:
+        fm = [info]
+    skipped = sorted({str(f.get("protocol")) for f in allf if f not in fm})
+    if skipped:
+        print(f"[watch] skipped protocols: {', '.join(skipped)}")
+
+    def hd_of(f: dict) -> dict:
+        h = dict(f.get("http_headers") or info.get("http_headers") or {})
+        if jar is not None and f.get("url") and not any(k.lower() == "cookie" for k in h):
+            try:
+                c = jar.get_cookie_header(f["url"])
+                if c:
+                    h["Cookie"] = c
+            except Exception:
+                pass
+        return h
+
+    def put(f: dict, **meta) -> str:
+        if f.get("protocol") in _FRAG:  # fragmented stream: yt-dlp downloads it, ffmpeg turns it into MP4
+            return _stream_put("", {}, yt={"url": page, "fid": str(f["format_id"]), "ck": ck}, **meta)
+        if str(f.get("protocol") or "").startswith("m3u8"):
+            HLS_URLS.add(f["url"])
+        return _stream_put(f["url"], hd_of(f), **meta)
+
+    def abr(f):
+        return f.get("abr") or f.get("tbr") or 0
+
+    def lname(f):
+        return f.get("_name") or (_lang_name(f.get("language")) if f.get("language") else "")
+
+    aud = [f for f in fm if nov(f.get("vcodec")) and not nov(f.get("acodec"))]
+    aud.sort(key=lambda f: (-(f.get("language_preference") or 0), -abr(f)))  # default language first
+    langs: dict = {}
+    for f in aud:
+        langs.setdefault(lname(f), []).append(f)
+    if len(langs) > 1:  # several languages / dubs: best stream of each language
+        picks = [fs[0] for fs in langs.values()][:12]
+    else:  # one language: offer its bitrate/codec variants
+        seen, picks = set(), []
+        for f in aud:
+            k = (f.get("acodec"), round(abr(f)), f.get("url") if not abr(f) else "")
+            if k not in seen:
+                seen.add(k)
+                picks.append(f)
+        picks = picks[:6]
+    auds = []
+    for f in picks:
+        ac = (f.get("acodec") or "").split(".")[0]
+        ac = "aac" if ac.startswith("mp4a") else ac
+        tail = f"{ac} {int(abr(f))}k" if abr(f) else ac
+        nm = lname(f)
+        auds.append({"token": put(f, aac=str(f.get("acodec") or "").startswith("mp4a")), "abr": int(abr(f)),
+                     "label": f"{nm} \u00b7 {tail}" if nm else tail})
+
+    def hasv(f):
+        if not nov(f.get("vcodec")):
+            return True
+        return f.get("vcodec") is None and f.get("acodec") is None and \
+            f.get("ext") in ("mp4", "webm", "mkv", "mov", "m4v", "flv", "ts")
+
+    allv = [f for f in fm if hasv(f)]
+    sep = bool(auds and any(f.get("acodec") == "none" for f in allv))
+    pool = [f for f in allv if f.get("acodec") == "none"] if sep else allv
+    best: dict = {}
+    for f in pool:
+        fam = _fam(f.get("vcodec"), f.get("ext"))
+        ok = fam in caps
+        h = _height(f)
+        key = (h, 1 if (f.get("fps") or 0) > 30 else 0, 0 if h else int((f.get("tbr") or 0) // 150))
+        sc = (ok, f.get("tbr") or 0)
+        if key not in best or sc > best[key][0]:
+            best[key] = (sc, f, fam, ok)
+    vids = []
+    for (h, hf, _b), (_sc, f, fam, ok) in sorted(best.items(), key=lambda kv: kv[0]):
+        if h:
+            lab = f"{h}p" + (str(int(f.get("fps") or 60)) if hf else "")
+        else:
+            lab = str(f.get("format_note") or f.get("format_id") or
+                      (f"{int(f['tbr'])}k" if f.get("tbr") else "Auto"))
+        vids.append({"h": h, "label": lab, "size": _fsize(f, dur), "enc": not ok,
+                     "codec": fam if fam != "other" else (f.get("vcodec") or ""),
+                     "token": put(f, aac=str(f.get("acodec") or "").startswith("mp4a"))})
+    if not vids and aud:  # audio-only source
+        a0 = aud[0]
+        vids = [{"h": 0, "label": "Audio", "size": 0, "enc": False, "codec": "",
+                 "token": put(a0, ao=True, aac=str(a0.get("acodec") or "").startswith("mp4a"))}]
+        sep, auds = False, []
+    if not vids:
+        raise ValueError("No playable stream found for this link.")
+    top = best[max(best)][1] if best else (aud[0] if aud else None)
+    if top is not None and not top.get("url"):
+        top = next((f for f in fm if f.get("url")), None)
+    if not dur and top is not None and not info.get("is_live"):  # no length from the site: ask ffmpeg
+        dur = _probe_media(top["url"], hd_of(top)).get("duration") if top.get("url") else None
+    amux = False
+    if not sep and len(auds) < 2 and best and top is not None and top.get("url"):
+        pa = _probe_media(top["url"], hd_of(top)).get("audios") or []  # several audio streams in ONE file
+        if len(pa) > 1:
+            amux = True
+            auds = [{"idx": i, "token": "", "abr": 0,
+                     "label": (_lang_name(a["lang"]) if a["lang"] and a["lang"] != "und" else f"Track {i + 1}")
+                     + " \u00b7 " + a["codec"]} for i, a in enumerate(pa[:12])]
+    subs: list = []
+
+    def pick_sub(lst):
+        for x in ("vtt", "srt", "ass", "ssa", "m3u8"):
+            for e in lst or []:
+                if e.get("ext") == x and e.get("url"):
+                    return e
+        return None
+
+    def add_sub(lang, lst, auto):
+        e = pick_sub(lst)
+        if not e or len(subs) >= 40:
+            return
+        nm = e.get("name") or _lang_name(lang)
+        subs.append({"token": _stream_put(e["url"], dict(info.get("http_headers") or {}), sub=e["ext"]),
+                     "label": nm + (" (auto)" if auto else ""), "auto": auto})
+
+    for lg, lst in (info.get("subtitles") or {}).items():
+        if lg != "live_chat":
+            add_sub(lg, lst, False)
+    acs = info.get("automatic_captions") or {}
+    for lg in ([k for k in acs if k.endswith("-orig")] or [k for k in ("en", "hi") if k in acs])[:3]:
+        add_sub(lg.replace("-orig", ""), acs[lg], True)
+    print(f"[watch] {len(vids)} qualities, {len(auds)} audio track(s), {len(subs)} caption track(s), length {dur}")
+    return {"title": info.get("title") or "", "duration": dur, "thumbnail": info.get("thumbnail"),
+            "sep": sep, "amux": amux, "audios": auds, "videos": vids, "subs": subs}
+
+
+def _resolve_watch(url: str, cookies_file: str, caps=()) -> dict:
+    """yt-dlp first (1800+ sites); if that fails, scan the page for HLS/MP4 links ourselves."""
+    caps = set(caps)
+    opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True,
+            "socket_timeout": 20, "retries": 3, "extractor_retries": 3}
+    if cookies_file:
+        opts["cookiefile"] = cookies_file
+    err = None
+    try:
+        with YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            if info and info.get("_type") == "playlist":
+                info = next((e for e in (info.get("entries") or []) if e), None)
+            if not info:
+                raise ValueError("Nothing to play here.")
+            return _watch_info(info, getattr(ydl, "cookiejar", None), caps, cookies_file or "")
+    except Exception as ex:
+        err = ex
+    if not url.startswith("ytsearch"):
+        try:
+            res = _fallback_watch(url, caps)
+            if res:
+                return res
+        except Exception:
+            pass
+    if "unsupported url" in str(err).lower():
+        raise ValueError("Couldn't find a playable video on this page (DRM-protected, login needed, or it "
+                         "loads only through scripts). Try uploading cookies.txt, or paste the direct "
+                         ".m3u8 / .mp4 link.")
+    raise err
+
+
+def _wait_if_paused(job_id: str) -> None:
+    while True:
+        j = JOBS.get(job_id)
+        if not j or not j.get("paused") or j.get("cancel"):
+            return
+        time.sleep(0.25)
+
+
+def set_paused(job_id, paused: bool) -> bool:
+    with JOBS_LOCK:
+        j = JOBS.get(job_id)
+        if not j or j.get("kind") != "download" or j.get("status") != "running":
+            return False
+        if paused and not j.get("paused"):
+            j.update(paused=True, pause_t=time.time(), speed=0)
+        elif not paused and j.get("paused"):
+            j["t0"] = (j.get("t0") or time.time()) + (time.time() - (j.pop("pause_t", None) or time.time()))
+            j["paused"] = False
+        else:
+            return True
+    _job_log(job_id, "Paused." if paused else "Resumed.", "warn" if paused else "ok")
+    return True
+
+
 # ---------------- HTTP handler ----------------
 INDEX_HTML = ""
 
@@ -1424,6 +2160,17 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             for k in ("cookies_file", "_act", "_tt", "_pend", "_frows"):
                 out.pop(k, None)
             self._send_json(200, out)
+        elif path == "/api/jobs":
+            with JOBS_LOCK:
+                act = [{"id": k, "title": v.get("title") or v.get("folder_name") or k} for k, v in JOBS.items()
+                       if v.get("kind") == "download" and v.get("status") in ("queued", "running")]
+            self._send_json(200, {"jobs": act})
+        elif path == "/api/sub":
+            self._sub({k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()})
+        elif path == "/api/play":
+            self._play({k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()})
+        elif path.startswith("/api/s/"):
+            self._proxy(path.rsplit("/", 1)[-1])
         elif path == "/api/files":
             self._send_json(200, {"files": _list_downloaded_files()})
         elif path.startswith("/api/spotify/"):
@@ -1435,6 +2182,203 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 super().do_GET()
         else:
             self.send_error(404)
+
+    def _proxy(self, tok: str) -> None:
+        """Range-capable pass-through for the player (8 MB upstream slices = no throttling)."""
+        import urllib.error
+        import urllib.request
+        ent = STREAMS.get(tok)
+        if not ent:
+            return self.send_error(404)
+        url, hd, _t = ent
+        m = re.match(r"bytes=(\d*)-(\d*)", self.headers.get("Range") or "")
+        s = int(m.group(1)) if m and m.group(1) else 0
+        e = int(m.group(2)) if m and m.group(2) else None
+        cap = s + (8 << 20) - 1
+        e = cap if e is None or e > cap else e
+        req = urllib.request.Request(url, headers={**hd, "Range": f"bytes={s}-{e}", "Accept-Encoding": "identity"})
+        try:
+            r = urllib.request.urlopen(req, timeout=30)
+        except urllib.error.HTTPError as ex:
+            return self.send_error(416 if ex.code == 416 else 502)
+        except Exception:
+            return self.send_error(502)
+        try:
+            with r:
+                self.send_response(206 if r.status == 206 else 200)
+                for k in ("Content-Type", "Content-Range", "Content-Length"):
+                    if r.headers.get(k):
+                        self.send_header(k, r.headers[k])
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                shutil.copyfileobj(r, self.wfile, 262144)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+            pass
+
+    def _play(self, q: dict) -> None:
+        """ffmpeg -> fragmented MP4 on the fly: any source format plays in any browser."""
+        import subprocess
+        import tempfile
+        vt, at = q.get("v") or "", q.get("a") or ""
+        v = STREAMS.get(vt)
+        a = STREAMS.get(at) if at else None
+        if not v:
+            return self.send_error(404)
+        if not _FFMPEG:
+            return self.send_error(503, "ffmpeg missing")
+        try:
+            ss = max(0.0, float(q.get("ss") or 0))
+        except ValueError:
+            ss = 0.0
+        ab = q.get("ab") or "320"
+        try:
+            am = int(q["am"]) if q.get("am") not in (None, "") else None
+        except ValueError:
+            am = None
+        vm = STREAM_META.get(vt) or {}
+        amt = (STREAM_META.get(at) if a else vm) or {}
+        piped = bool(vm.get("yt") or (a and amt.get("yt")))
+
+        def attempt(mode: str, sect: bool) -> bool:
+            procs: list = []
+            fds: list = []
+
+            def inp(ent, tok):
+                y = (STREAM_META.get(tok) or {}).get("yt")
+                if y:  # fragmented stream: yt-dlp writes it to a pipe, ffmpeg reads the pipe
+                    yc = [sys.executable, "-m", "yt_dlp", "-q", "--no-warnings", "--no-playlist", "--no-part",
+                          "-f", y["fid"], "-o", "-"]
+                    if y.get("ck"):
+                        yc += ["--cookies", y["ck"]]
+                    if sect:
+                        yc += ["--download-sections", f"*{ss:.0f}-inf"]
+                    yp = subprocess.Popen(yc + [y["url"]], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                    procs.append(yp)
+                    fds.append(yp.stdout.fileno())
+                    return (["-ss", f"{ss:.3f}"] if ss > 0 and not sect else []) + ["-i", f"pipe:{fds[-1]}"]
+                c = ["-ss", f"{ss:.3f}"] if ss > 0 else []
+                if _is_hls(ent[0]):
+                    c += ["-allowed_extensions", "ALL"]
+                hs = "".join(f"{k}: {x}\r\n" for k, x in ent[1].items()
+                             if k.lower() not in ("accept-encoding", "range", "host"))
+                if hs:
+                    c += ["-headers", hs]
+                return ["-thread_queue_size", "1024"] + c + ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+                            "-i", ent[0]]
+
+            err = tempfile.TemporaryFile()
+            p = None
+            try:
+                cmd = [_FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", "-fflags", "+genpts"] + inp(v, vt)
+                if a:
+                    cmd += inp(a, at)
+                if vm.get("ao"):
+                    cmd += ["-map", "0:a:0", "-vn"]
+                else:
+                    cmd += ["-map", "0:v:0", "-map", "1:a:0?" if a else (f"0:a:{am}" if am is not None else "0:a:0?")]
+                    cmd += ["-c:v", "copy"] if mode == "copy" else \
+                        ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]
+                if mode == "copy" and ab == "orig" and amt.get("aac"):
+                    cmd += ["-c:a", "copy"]
+                else:
+                    cmd += ["-af", "aresample=async=1000:first_pts=0",
+                            "-c:a", "aac", "-b:a", (ab if ab in ("128", "192", "256", "320") else "320") + "k",
+                            "-ac", "2"]
+                cmd += ["-max_muxing_queue_size", "2048", "-avoid_negative_ts", "make_zero", "-movflags",
+                        "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"]
+                p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, pass_fds=tuple(fds))
+                for yp in procs:
+                    yp.stdout.close()  # ffmpeg owns the read end now
+                try:
+                    first = p.stdout.read1(262144)
+                except Exception:
+                    first = b""
+                if not first:
+                    p.kill()
+                    p.wait()
+                    err.seek(0)
+                    tail = err.read().decode("utf-8", "ignore").strip().splitlines()[-2:]
+                    print(f"[play] ffmpeg ({mode}{', sections' if sect else ''}) gave nothing: "
+                          f"{' | '.join(tail)[:220]}")
+                    return False
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(first)
+                while True:
+                    buf = p.stdout.read1(262144)
+                    if not buf:
+                        break
+                    self.wfile.write(buf)
+                return True
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+                return True
+            except Exception as ex:  # noqa: BLE001
+                print(f"[play] {mode}: {type(ex).__name__}: {str(ex)[:120]}")
+                return False
+            finally:
+                for x in [p] + procs:
+                    try:
+                        if x is not None:
+                            x.kill()
+                            x.wait()
+                    except Exception:
+                        pass
+                err.close()
+
+        # stream-copy only from the very start: after a seek the copied video snaps to the previous keyframe
+        # while audio starts exactly -> drift. Re-encoding is frame-accurate, so seeks stay in sync.
+        for mode in (("copy", "enc") if (q.get("vc") == "copy" and ss <= 0.5) else ("enc",)):
+            for sect in ((True, False) if (piped and ss > 5) else (False,)):
+                if attempt(mode, sect):
+                    return
+        self.send_error(502)
+
+    def _sub(self, q: dict) -> None:
+        """Caption file for the player (VTT/SRT as is, anything else converted by ffmpeg)."""
+        tok = q.get("t") or ""
+        ent = STREAMS.get(tok)
+        ext = (STREAM_META.get(tok) or {}).get("sub")
+        if not ent or not ext:
+            return self.send_error(404)
+
+        def build() -> bytes:
+            import subprocess
+            import urllib.request
+            url, hd, _t = ent
+            hs = _hdr_str(hd)
+            if ext == "m3u8":
+                cmd = [_FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", "-allowed_extensions", "ALL"]
+                if hs:
+                    cmd += ["-headers", hs]
+                return subprocess.run(cmd + ["-i", url, "-f", "webvtt", "pipe:1"],
+                                      capture_output=True, timeout=60).stdout
+            hh = {"User-Agent": _UA, **{k: v for k, v in hd.items()
+                                        if k.lower() not in ("accept-encoding", "range", "host")}}
+            with urllib.request.urlopen(urllib.request.Request(url, headers=hh), timeout=20) as r:
+                data = r.read(3 << 20)
+            if ext in ("vtt", "srt"):
+                return data
+            return subprocess.run([_FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", "pipe:0",
+                                   "-f", "webvtt", "pipe:1"], input=data, capture_output=True, timeout=60).stdout
+
+        try:
+            body = _cached(("sub", tok), 3600, build)
+        except Exception:
+            return self.send_error(502)
+        if not body:
+            return self.send_error(404)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/vtt; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
 
     def do_HEAD(self):
         path = urlparse(self.path).path
@@ -1524,6 +2468,24 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     if j is not None:
                         j["cancel"] = True
                 return self._send_json(200, {"ok": j is not None})
+            if path == "/api/watch":
+                u = (data.get("url") or "").strip()
+                if not (u.startswith("http") or u.startswith("ytsearch")):
+                    return self._send_json(400, {"error": "No link to play."})
+                ck = _safe_cookie(data.get("cookies_file") or "")
+                caps = tuple(sorted(x for x in (data.get("caps") or "").split(",")
+                                    if x in ("avc1", "vp9", "av1", "hevc")))
+                if data.get("fresh"):
+                    with _CACHE_LOCK:
+                        _CACHE.pop(("watch", u, ck, caps), None)
+                try:
+                    return self._send_json(200, dict(_cached(("watch", u, ck, caps), 1200,
+                                                             lambda: _resolve_watch(u, ck, caps))))
+                except Exception as ex:
+                    return self._send_json(400, {"error": _friendly_error(ex)})
+            if path == "/api/pause":
+                ok = set_paused(data.get("job_id"), bool(data.get("paused", True)))
+                return self._send_json(200, {"ok": ok})
             if path == "/api/probe":
                 if not _split_urls(data.get("url", "")):
                     return self._send_json(400, {"error": "Please paste at least one YouTube URL."})
@@ -1544,6 +2506,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                         "playlist_items": data.get("playlist_items") or "",
                         "folder_name": f"{folder}_{jid[:4]}",
                         "cookies_file": _safe_cookie(data.get("cookies_file") or ""),
+                        "paused": False, "title": data.get("title") or "",
                         "current_file": "", "current_pct": 0, "completed_items": 0,
                         "total_items": data.get("total_items") or len(data.get("urls") or []) or 1, "log": []}
                 threading.Thread(target=run_download, args=(jid,), daemon=True).start()
@@ -1889,8 +2852,9 @@ cb.onclick=async()=>{if(!cArm){cArm=1;cb.textContent="TAP AGAIN TO CANCEL";cb.cl
 $("#cancelF").onclick=()=>reset();
 const srvCancel=()=>api("/api/cancel",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({job_id:S.job})}).catch(e=>toast(e.message));
 /* resume a running download after a page refresh */
-(async()=>{try{const id=localStorage.getItem("ytdl_job");if(!id)return;const j=await api("/api/job/"+id);if(j.kind==="download"&&(j.status==="running"||j.status==="queued")){S.busy=true;S.target=1;S.job=id;$("#pT").textContent="Resuming…";go("prog");poll(id,"dl")}else localStorage.removeItem("ytdl_job")}catch(_){try{localStorage.removeItem("ytdl_job")}catch(__){}}})();
+(async()=>{try{localStorage.removeItem("ytdl_job");return;const j=await api("/api/job/"+id);if(j.kind==="download"&&(j.status==="running"||j.status==="queued")){S.busy=true;S.target=1;S.job=id;$("#pT").textContent="Resuming…";go("prog");poll(id,"dl")}else localStorage.removeItem("ytdl_job")}catch(_){try{localStorage.removeItem("ytdl_job")}catch(__){}}})();
 $("#url").focus({preventScroll:true});
+window.__5D={S,$,$$,esc,api,sleep,go,phase,toast,fmtS,fmtE,selIdx,refreshLib,reset,rng,fb};
 })();
 </script></body></html>
 """
@@ -1898,6 +2862,12 @@ $("#url").focus({preventScroll:true});
 # Inject the parallel-chunk "turbo" saver (client side of fastdl.py) into the page.
 if fastdl:
     INDEX_HTML = INDEX_HTML.replace("</body>", fastdl.html_tag() + "</body>")
+
+try:  # watch player + multi-download dock + pause/resume (front end)
+    import extras
+    INDEX_HTML = INDEX_HTML.replace("</body>", extras.html_tag() + "</body>")
+except ImportError:
+    print("[setup] extras.py not found next to webapp.py: watch / multi-download / pause UI disabled.")
 
 
 def main():
