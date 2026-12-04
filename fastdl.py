@@ -1,3 +1,4 @@
+# [upgrade-v6]
 """
 fastdl.py: fastest possible server -> user-device file delivery for webapp.py (stdlib only).
 
@@ -205,6 +206,8 @@ const css=`
 #tb-p .rp{font:900 13px ui-sans-serif,system-ui;font-variant-numeric:tabular-nums;color:#7fe3ff}
 #tb-p .rx{width:22px;height:22px;border-radius:50%;border:0;background:none;color:var(--mu,#6b6d92);cursor:pointer;font:700 11px ui-sans-serif}
 #tb-p .rx:hover{color:#ff6b8a}
+#tb-p .rz{width:22px;height:22px;border-radius:50%;border:0;background:none;color:var(--mu,#6b6d92);cursor:pointer;font:700 10px ui-sans-serif}
+#tb-p .rz:hover{color:#00e5ff}
 #tb-p .r2{color:var(--mu,#6b6d92);font:500 11px ui-sans-serif,system-ui;margin:2px 0 7px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #tb-p .r3{display:flex;align-items:center;gap:10px}
 #tb-p .dts{display:flex;gap:4px;flex:0 0 auto}
@@ -228,7 +231,7 @@ P.innerHTML=`<i class="glow"></i>
 <span class="ic"><i></i><i></i><i></i><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>
 <div class="tbn"><b id="tb-n">Turbo downloads</b><small id="tb-m"></small></div>
 <div class="tbpc"><b id="tb-pc">0</b><span>%</span></div>
-<button class="hb" id="tb-mn" title="minimize">\u2013</button><button class="hb" id="tb-x" title="cancel all / close">\u2715</button></div>
+<button class="hb" id="tb-pz" title="pause / resume all">\u275a\u275a</button><button class="hb" id="tb-mn" title="minimize">\u2013</button><button class="hb" id="tb-x" title="cancel all / close">\u2715</button></div>
 <div class="tbbar"><div class="tbfill" id="tb-f"></div></div>
 <canvas class="spark" id="tb-sp"></canvas>
 <div class="stats"><div><small>speed</small><b id="tb-sv">\u2014</b></div><div><small>time left</small><b id="tb-et">\u2014</b></div><div><small id="tb-dnl">received</small><b id="tb-dn">\u2014</b></div><div><small>connections</small><b id="tb-cn">\u2014</b></div></div>
@@ -289,6 +292,7 @@ function closePanel(){
  clearTimeout(M.hideT);P.classList.remove("on");
  setTimeout(()=>{if(!M.tasks.some(t=>!t.fin)){M.tasks=[];SRV.tasks.clear();L.innerHTML=""}},900)}
 $("tb-mn").onclick=()=>P.classList.toggle("min");
+$("tb-pz").onclick=()=>{const a=M.tasks.filter(t=>!t.fin&&!t.srv);if(!a.length)return;const on=!a.every(t=>t.paused);a.forEach(t=>setPause(t,on));$("tb-pz").textContent=on?"\u25b6":"\u275a\u275a"};
 const xb=$("tb-x");
 function disarm(){M.armed=false;clearTimeout(M.armT);xb.classList.remove("arm");xb.textContent="\u2715"}
 xb.onclick=()=>{
@@ -299,14 +303,17 @@ xb.onclick=()=>{
 /* ================= rows ================= */
 function mkRow(t){
  const d=document.createElement("div");d.className="tr";d.dataset.s=t.state;
- d.innerHTML=`<div class="r1"><span class="rn"></span><b class="rp">0%</b><button class="rx" title="cancel / remove">\u2715</button></div><div class="r2"></div><div class="r3"><span class="dts" title="check \u2192 destination \u2192 download \u2192 save"><i></i><i></i><i></i><i></i></span><canvas class="rc"></canvas></div>`;
+ d.innerHTML=`<div class="r1"><span class="rn"></span><b class="rp">0%</b><button class="rz" title="pause / resume">\u275a\u275a</button><button class="rx" title="cancel / remove">\u2715</button></div><div class="r2"></div><div class="r3"><span class="dts" title="check \u2192 destination \u2192 download \u2192 save"><i></i><i></i><i></i><i></i></span><canvas class="rc"></canvas></div>`;
  const e={root:d,rn:d.querySelector(".rn"),rp:d.querySelector(".rp"),r2:d.querySelector(".r2"),dots:[...d.querySelectorAll(".dts i")],cv:d.querySelector(".rc"),x:d.querySelector(".rx"),s:"",tx:"",pp:"",dk:-9};
  e.rn.textContent=t.name;e.rn.title=t.name;
+ e.pz=d.querySelector(".rz");if(t.srv)e.pz.style.display="none";
+ e.pz.onclick=()=>{if(!t.fin&&!t.srv)setPause(t,!t.paused)};
  if(t.srv)d.querySelector(".dts").title="resolve \u2192 download \u2192 process \u2192 ready";
  e.x.onclick=()=>{if(!t.fin)cancelTask(t,"Cancelled");else{d.remove();M.tasks=M.tasks.filter(z=>z!==t);if(t.srv)SRV.tasks.delete(t.key);if(!M.tasks.length)closePanel()}};
  L.appendChild(d);t.el=e;return e}
 function dotIdx(t){if(t.srv)return t.state==="resolve"?0:t.state==="run"?2:t.state==="process"?3:t.state==="done"?4:-1;return t.state==="probe"||t.state==="queued"?-1:t.state==="dest"?1:t.state==="run"?2:t.state==="save"?3:t.state==="done"?4:-1}
 function rowText(t,now){
+ if(t.paused&&!t.fin&&!t.srv&&(t.state==="run"||t.state==="queued"))return "Paused \u00b7 "+fb(t.bytes)+" / "+fb(t.size);
  if(t.srv)switch(t.state){
   case "resolve":return "Resolving direct links on the server\u2026";
   case "run":return t.engine==="std"?Math.round((t.size?t.bytes/t.size:t.frac)*100)+"% \u00b7 "+fsp(t.sp)+" \u00b7 standard downloader":fb(t.bytes)+" / "+fb(t.size)+" \u00b7 "+fsp(t.sp)+" \u00b7 "+t.live+" conn \u00b7 server turbo";
@@ -414,6 +421,7 @@ function endTask(t,state,text){
  if(t.fin)return;
  t.fin=true;t.state=state;if(text)t.note=text;t.ctl.abort();killWriter(t,true);releaseMem(t);
  activate();checkIdle();pump()}
+function setPause(t,on){if(t.fin||t.srv)return;t.paused=on;if(t.el)t.el.pz.textContent=on?"\u25b6":"\u275a\u275a";if(!on)pump()}
 function cancelTask(t,text){
  if(t.srv){
   if(t.fin)return;
@@ -464,13 +472,14 @@ function pump(){
  while(M.conn<PAR){
   let best=null;
   for(const t of M.tasks){
-   if(t.srv||t.state!=="run"||t.fin||t.next>=t.n||t.wq>=MAXWQ)continue;
+   if(t.srv||t.state!=="run"||t.fin||t.next>=t.n||t.wq>=MAXWQ||t.paused)continue;
    if(!best||t.live<best.live)best=t}
   if(!best)break;
   runChunk(best,best.next++)}}
 async function getChunk(t,i){
  const s=i*t.CH,len=t.len(i),e=s+len-1;
  for(let k=0;;k++){
+  while(t.paused&&!t.ctl.signal.aborted)await sleep(150);
   let got=0;t.cl[i]=0;t.st[i]=1;
   try{
    const res=await fetch(t.url,{headers:{Range:`bytes=${s}-${e}`},signal:t.ctl.signal,cache:"no-store"});
@@ -479,6 +488,7 @@ async function getChunk(t,i){
    if(res.body&&res.body.getReader){
     const rd=res.body.getReader();
     for(;;){
+     while(t.paused&&!t.ctl.signal.aborted)await sleep(150);
      const {done,value}=await rd.read();if(done)break;
      if(got+value.length>len)throw new Error("overflow");
      buf.set(value,got);got+=value.length;t.cl[i]=got;t.bytes+=value.length}}
@@ -521,7 +531,7 @@ async function add(url,name,o){
  if(size<MINSZ&&!o.force&&!M.tasks.some(t=>!t.fin))return native(url,name);
  const CH=Math.max(2<<20,Math.min(16<<20,Math.ceil(size/(PAR*4)/1048576)*1048576)),n=Math.ceil(size/CH),cn=Math.min(n,MAXCELLS);
  const t={id:++M.seq,url,name,size,n,CH,len:i=>Math.min(size,(i+1)*CH)-i*CH,g:Math.ceil(n/cn),cn,
-  state:"queued",fin:false,wait:false,ctl:new AbortController(),dir:o.dir||null,w:null,parts:null,memHeld:0,
+  state:"queued",fin:false,paused:false,wait:false,ctl:new AbortController(),dir:o.dir||null,w:null,parts:null,memHeld:0,
   bytes:0,sp:0,lb:0,pc:0,live:0,wq:0,doneN:0,next:0,cl:new Float64Array(n),st:new Uint8Array(n),note:"",noteT:0,t0:0,dur:0,el:null,failed:false,cancelled:false};
  M.tasks.push(t);mkRow(t);openPanel();ensureTick();activate()}
 
